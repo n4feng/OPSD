@@ -69,6 +69,16 @@ cd eval
 bash run_eval.sh
 ```
 
+### Local experiment reports
+
+Use a fresh output directory for each new run. OPSD, GRPO, and SFT record their configuration and logged metrics in `metrics.sqlite3` in the run directory. From the repository root, generate a console summary and a JSON report with this command. When plottable metrics exist, it also saves a Matplotlib figure called `metrics.png`.
+
+```bash
+python report.py /path/to/run
+```
+
+The JSON report is saved as `report.json`. Math evaluation prints its results and saves detailed JSON. If the checkpoint belongs to a tracked training run, evaluation also records its results in that run's database. Standalone evaluations save a database alongside their JSON output.
+
 ### Evaluation Results across Tasks on Qwen3-1.7B
 
 ## Thinking Mode Eval:
@@ -290,7 +300,7 @@ bash run_eval_nonthink.sh
 | `--beta` | — | Interpolation weight for the JSD mixture distribution. Beta=0 means forward KL and 1 means reverse KL. |
 | `--jsd_token_clip` | 0.05 | Clip the point-wise JSD loss contributions to a maximum value before summing over vocabulary (i.e., clipping is applied point-wise, not to the vocabulary-summed loss). This can improve stability by preventing stylistic tokens from dominating the training signal. Note when clipping is applied, the loss can be negative due to positive KL summand being capped. | 
 | `--reason_first` | `False` | Prepend an explicit rationalization to the teacher context before distillation. |
-| `--run_config` | `None` | Custom name suffix for the output directory and WandB run. |
+| `--run_config` | `None` | Custom name for the run and subdirectory under `--output_dir`. |
 
 ### SFT Baseline
 

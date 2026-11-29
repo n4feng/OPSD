@@ -1,5 +1,4 @@
 import os
-import wandb
 
 from datasets import load_dataset
 from transformers import AutoTokenizer
@@ -16,8 +15,7 @@ from trl import (
 )
 
 
-# Enable logging in a Hugging Face Space
-os.environ.setdefault("TRACKIO_SPACE_ID", "trl-trackio")
+from tracking import run_training
 
 
 def make_format_fn(tokenizer):
@@ -45,10 +43,12 @@ def make_format_fn(tokenizer):
 
 if __name__ == "__main__":
     parser = TrlParser((ScriptArguments, SFTConfig, ModelConfig))
+    parser.set_defaults(report_to="none")
     script_args, training_args, model_args = parser.parse_args_and_config()
+    training_args.report_to = []
 
     ################
-    # WandB Run Name
+    # Run Name
     ################
     # Extract model name from path (e.g., "Qwen3-1.7B" from "/home/siyanzhao/models/Qwen3-1.7B")
     model_name = model_args.model_name_or_path.split("/")[-1]
@@ -65,34 +65,9 @@ if __name__ == "__main__":
     )
 
     # Create concise run name
-    full_wandb_run_name = (
+    run_name = (
         f"SFT_{model_name}_" f"lr{lr_str}_" f"bs{effective_batch_size}_" f"ep{training_args.num_train_epochs}"
     )
-
-    ################
-    # WandB Initialization
-    ################
-    # Only initialize wandb on main process (LOCAL_RANK 0 or not set)
-    if os.environ.get("LOCAL_RANK", "0") == "0":
-        wandb.init(
-            entity="zsyucla",
-            project="sft-math-reasoning",
-            name=full_wandb_run_name,
-            config={
-                "model_name": model_args.model_name_or_path,
-                "learning_rate": training_args.learning_rate,
-                "per_device_train_batch_size": training_args.per_device_train_batch_size,
-                "gradient_accumulation_steps": training_args.gradient_accumulation_steps,
-                "effective_batch_size": effective_batch_size,
-                "num_train_epochs": training_args.num_train_epochs,
-                "max_seq_length": training_args.max_length,
-                "use_peft": model_args.use_peft,
-                "lora_r": model_args.lora_r if model_args.use_peft else None,
-                "lora_alpha": model_args.lora_alpha if model_args.use_peft else None,
-                "gradient_checkpointing": training_args.gradient_checkpointing,
-                "num_processes": num_processes,
-            },
-        )
 
     ################
     # Model & Tokenizer
@@ -149,5 +124,4 @@ if __name__ == "__main__":
         peft_config=get_peft_config(model_args),
     )
 
-    trainer.train()
-    trainer.save_model(training_args.output_dir)
+    run_training(trainer, name=run_name, kind="sft", script_args=script_args, model_args=model_args)

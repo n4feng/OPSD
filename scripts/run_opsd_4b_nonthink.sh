@@ -35,5 +35,4 @@ accelerate launch \
     --fixed_teacher \
     --student_thinking False \
     --teacher_thinking False \
-    --jsd_token_clip 1e-6 \
-    --wandb_project OPSD
+    --jsd_token_clip 1e-6

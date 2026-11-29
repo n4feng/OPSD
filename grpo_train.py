@@ -1,6 +1,6 @@
 import os
-import wandb
 import re
+from functools import partial
 
 from math_verify import parse, verify
 
@@ -19,9 +19,7 @@ from trl import (
 )
 from dataclasses import dataclass, field
 
-
-# Enable logging in a Hugging Face Space
-os.environ.setdefault("TRACKIO_SPACE_ID", "trl-trackio")
+from tracking import run_training
 
 
 @dataclass
@@ -32,18 +30,28 @@ class CustomScriptArguments(ScriptArguments):
         default=None,
         metadata={
             "help": "Run name for this experiment. Will be used for both the output directory "
-            "(appended to output_dir) and WandB run name. If not specified, will generate "
+            "(appended to output_dir) and the SQLite run name. If not specified, will generate "
             "automatic name based on hyperparameters."
         },
     )
-    wandb_entity: str = field(
-        default=None,
-        metadata={"help": "WandB entity (username or team name) to log runs under."},
-    )
-    wandb_project: str = field(
-        default="grpo-training",
-        metadata={"help": "WandB project name to log runs under."},
-    )
+
+
+def completion_rows(trainer, _step):
+    # TRL collects these across ranks before invoking Trainer.on_log.
+    logs = trainer._logs
+    rows = []
+    seen = set()
+    for index, (prompt, completion, advantage) in enumerate(zip(logs["prompt"], logs["completion"], logs["advantages"])):
+        if trainer.log_unique_prompts and prompt in seen:
+            continue
+        seen.add(prompt)
+        rows.append({
+            "prompt": prompt,
+            "completion": completion,
+            "advantage": advantage,
+            "rewards": {name: values[index] for name, values in logs["rewards"].items()},
+        })
+    return rows
 
 
 def extract_boxed_answer(text):
@@ -134,10 +142,12 @@ def make_format_prompt(tokenizer):
 
 if __name__ == "__main__":
     parser = TrlParser((CustomScriptArguments, GRPOConfig, ModelConfig))
+    parser.set_defaults(report_to="none")
     script_args, training_args, model_args = parser.parse_args_and_config()
+    training_args.report_to = []
 
     ################
-    # WandB Run Name & Output Directory
+    # Run Name & Output Directory
     ################
     # Format learning rate (e.g., 2e-5 -> "2e-5")
     lr_str = f"{training_args.learning_rate:.0e}".replace("e-0", "e-")
@@ -152,7 +162,7 @@ if __name__ == "__main__":
 
     # Use custom run_config if provided, otherwise generate automatic name
     if script_args.run_config:
-        full_wandb_run_name = f"{script_args.run_config}_lr{lr_str}_bs{effective_batch_size}"
+        run_name = f"{script_args.run_config}_lr{lr_str}_bs{effective_batch_size}"
         # Append run_config to output_dir if it doesn't already end with it
         if not training_args.output_dir.endswith(script_args.run_config):
             from pathlib import Path
@@ -163,7 +173,7 @@ if __name__ == "__main__":
         model_name = model_args.model_name_or_path.split("/")[-1]
 
         # Create concise run name
-        full_wandb_run_name = (
+        run_name = (
             f"GRPO_{model_name}_"
             f"lr{lr_str}_"
             f"bs{effective_batch_size}_"
@@ -175,44 +185,13 @@ if __name__ == "__main__":
     print(f"\n{'='*80}")
     print(f"RUN CONFIGURATION")
     print(f"{'='*80}")
-    print(f"WandB Run Name: {full_wandb_run_name}")
+    print(f"Run Name: {run_name}")
     print(f"Output Directory: {training_args.output_dir}")
     print(f"Num Generations: {training_args.num_generations}")
     print(f"Temperature: {training_args.temperature}")
     print(f"Max Prompt Length: {training_args.max_prompt_length}")
     print(f"Max Completion Length: {training_args.max_completion_length}")
     print(f"{'='*80}\n")
-
-    ################
-    # WandB Initialization
-    ################
-    # Only initialize wandb on main process (LOCAL_RANK 0 or not set)
-    if os.environ.get("LOCAL_RANK", "0") == "0":
-        wandb.init(
-            entity=script_args.wandb_entity,
-            project=script_args.wandb_project,
-            name=full_wandb_run_name,
-            config={
-                "model_name": model_args.model_name_or_path,
-                "learning_rate": training_args.learning_rate,
-                "per_device_train_batch_size": training_args.per_device_train_batch_size,
-                "gradient_accumulation_steps": training_args.gradient_accumulation_steps,
-                "effective_batch_size": effective_batch_size,
-                "num_train_epochs": training_args.num_train_epochs,
-                "num_generations": training_args.num_generations,
-                "max_prompt_length": training_args.max_prompt_length,
-                "max_completion_length": training_args.max_completion_length,
-                "temperature": training_args.temperature,
-                "beta": training_args.beta,
-                "use_peft": model_args.use_peft,
-                "lora_r": model_args.lora_r if model_args.use_peft else None,
-                "lora_alpha": model_args.lora_alpha if model_args.use_peft else None,
-                "gradient_checkpointing": training_args.gradient_checkpointing,
-                "num_processes": num_processes,
-                "loss_type": training_args.loss_type,
-                "scale_rewards": training_args.scale_rewards,
-            },
-        )
 
     ################
     # Model & Tokenizer
@@ -305,7 +284,12 @@ if __name__ == "__main__":
             resume_from_checkpoint = os.path.join(training_args.output_dir, checkpoints[-1])
             print(f"Resuming from checkpoint: {resume_from_checkpoint}")
 
-    trainer.train(resume_from_checkpoint=resume_from_checkpoint)
-
-    # Save model
-    trainer.save_model(training_args.output_dir)
+    run_training(
+        trainer,
+        name=run_name,
+        kind="grpo",
+        script_args=script_args,
+        model_args=model_args,
+        checkpoint=resume_from_checkpoint,
+        completion_rows=partial(completion_rows, trainer) if training_args.log_completions else None,
+    )

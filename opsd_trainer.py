@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import random
 import textwrap
@@ -19,6 +20,7 @@ import warnings
 from collections import defaultdict, deque
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from typing import Any, Optional
 
 import torch
@@ -33,7 +35,6 @@ from transformers.data.data_collator import DataCollator
 from transformers.feature_extraction_utils import FeatureExtractionMixin
 from transformers.generation.configuration_utils import GenerationConfig
 from transformers.image_processing_utils import BaseImageProcessor
-from transformers.integrations.integration_utils import is_wandb_available
 from transformers.modeling_utils import PreTrainedModel
 from transformers.processing_utils import ProcessorMixin
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
@@ -47,7 +48,6 @@ from transformers.utils import (
 )
 
 from trl.data_utils import is_conversational, maybe_convert_to_chatml, pack_dataset, truncate_dataset
-from trl.extras.profiling import profiling_decorator
 from trl.extras.vllm_client import VLLMClient
 from trl.import_utils import is_vllm_available
 from trl.models import prepare_deepspeed
@@ -66,9 +66,6 @@ from data_collator import SelfDistillationDataCollator
 
 if is_peft_available():
     from peft import PeftConfig
-
-if is_wandb_available():
-    import wandb
 
 if is_vllm_available():
     from vllm import LLM, SamplingParams
@@ -236,7 +233,6 @@ class OPSDTrainer(SFTTrainer):
 
         # Track generation outputs for saving
         self._generation_outputs_buffer = []
-        self._generation_save_frequency = 5  # Save every 5 steps
 
         self.generation_config = GenerationConfig(
             max_new_tokens=args.max_completion_length,
@@ -275,17 +271,11 @@ class OPSDTrainer(SFTTrainer):
         self._total_train_tokens = 0
         self.log_completions = args.log_completions
         self.log_completion_steps = args.log_completions_steps
-        self.wandb_log_unique_prompts = args.wandb_log_unique_prompts
         self.num_completions_to_print = args.num_completions_to_print
         # maxlen is set to the total number of forward passes per step. This value of `maxlen` ensures we log only the
         # final optimization step.
         maxlen = self.accelerator.num_processes * args.per_device_train_batch_size * args.steps_per_generation
-        self._textual_logs = {
-            "prompt": deque(maxlen=maxlen),
-            "completion": deque(maxlen=maxlen),
-            "rewards": defaultdict(lambda: deque(maxlen=maxlen)),
-            "advantages": deque(maxlen=maxlen),
-        }
+        self._completion_samples = deque(maxlen=maxlen)
 
         self.use_vllm = args.use_vllm
         if self.use_vllm:
@@ -851,7 +841,6 @@ class OPSDTrainer(SFTTrainer):
 
         return generated_tokens, new_attention_mask, new_labels
 
-    @profiling_decorator
     def _generate_on_policy_outputs_vllm(self, inputs, generation_config, pad_token_id=None):
         """Generate on-policy outputs from student prompts using vLLM."""
         import time
@@ -1249,42 +1238,36 @@ class OPSDTrainer(SFTTrainer):
             empty_cache()
             self.vllm_engine.wake_up(tags=["kv_cache"])
 
-    def _save_generation_outputs(self, step: int):
-        """Save generation outputs to disk."""
-        if not self.accelerator.is_main_process:
+    def save_generation_outputs(self, store, step: int):
+        if not self._generation_outputs_buffer:
             return
 
-        if len(self._generation_outputs_buffer) == 0:
-            return
-
-        import json
-        from pathlib import Path
-
-        # Create generations directory in output_dir
         generations_dir = Path(self.args.output_dir) / "generations"
         generations_dir.mkdir(parents=True, exist_ok=True)
-
-        # Save to JSON file
         output_file = generations_dir / f"generations_step_{step}.json"
-
         output_data = {
             "step": step,
             "num_samples": len(self._generation_outputs_buffer),
             "generations": self._generation_outputs_buffer,
         }
+        store.record("generations", step, output_data)
 
-        with open(output_file, "w", encoding="utf-8") as f:
+        with output_file.open("w", encoding="utf-8") as f:
             json.dump(output_data, f, indent=2, ensure_ascii=False)
-
-        print(f"\n{'='*80}")
-        print(f"Saved {len(self._generation_outputs_buffer)} generation outputs to:")
-        print(f"  {output_file}")
-        print(f"{'='*80}\n")
-
-        # Clear buffer after saving
+        print(f"Saved {len(self._generation_outputs_buffer)} generation samples to {output_file}")
         self._generation_outputs_buffer.clear()
 
-    @profiling_decorator
+    def completion_rows(self, step):
+        if step % self.log_completion_steps != 0:
+            return []
+        unique_prompts = {}
+        for prompt, completion in self._completion_samples:
+            unique_prompts.setdefault(prompt, completion)
+        rows = [{"prompt": prompt, "completion": completion} for prompt, completion in unique_prompts.items()]
+        if self.num_completions_to_print and len(rows) > self.num_completions_to_print:
+            rows = random.Random(42).sample(rows, self.num_completions_to_print)
+        return rows
+
     def training_step(
         self, model: nn.Module, inputs: dict[str, torch.Tensor | Any], num_items_in_batch: int | None = None
     ) -> torch.Tensor:
@@ -1418,14 +1401,13 @@ class OPSDTrainer(SFTTrainer):
 
         inputs["labels"] = labels
 
-        # Log prompt and completion texts
-        self._textual_logs["prompt"].extend(gather_object(prompt_texts))
-        self._textual_logs["completion"].extend(gather_object(completion_texts))
-
-        # Collect generation outputs for saving
-        for prompt, completion in zip(prompt_texts, completion_texts):
-            self._generation_outputs_buffer.append(
+        samples = list(zip(prompt_texts, completion_texts))
+        if self.log_completions:
+            self._completion_samples.extend(gather_object(samples))
+        if self.accelerator.is_main_process:
+            self._generation_outputs_buffer.extend(
                 {"step": self.state.global_step, "prompt": prompt, "completion": completion}
+                for prompt, completion in samples
             )
 
         # Occasionally print student's generation with 1% probability
@@ -1439,14 +1421,6 @@ class OPSDTrainer(SFTTrainer):
             print(f"{'='*80}\n")
 
         loss = super().training_step(model, inputs, num_items_in_batch)
-
-        # Save generation outputs every N steps
-        if (
-            self.state.global_step > 0
-            and self.state.global_step % self._generation_save_frequency == 0
-            and self.accelerator.sync_gradients
-        ):
-            self._save_generation_outputs(self.state.global_step)
 
         loss_scalar = float(loss.detach())
         ga = max(1, int(self.args.gradient_accumulation_steps))
@@ -1514,24 +1488,3 @@ class OPSDTrainer(SFTTrainer):
         logs = {**logs, **metrics}
         super().log(logs, start_time)
         self._metrics[mode].clear()
-
-        if (
-            self.accelerator.is_main_process
-            and self.log_completions
-            and ((self.state.global_step % self.log_completion_steps) == 0)
-        ):
-
-            if self.args.report_to and "wandb" in self.args.report_to and wandb.run is not None:
-                import pandas as pd
-
-                table = {
-                    "step": [str(self.state.global_step)] * len(self._textual_logs["prompt"]),
-                    "prompt": self._textual_logs["prompt"],
-                    "completion": self._textual_logs["completion"],
-                }
-                df = pd.DataFrame(table)
-                if self.wandb_log_unique_prompts:
-                    df = df.drop_duplicates(subset=["prompt"])
-                if self.num_completions_to_print and len(df) > 0:
-                    df = df.sample(n=self.num_completions_to_print, random_state=42)
-                wandb.log({"completions": wandb.Table(dataframe=df)})

@@ -1,28 +1,30 @@
-accelerate launch \
+# Use the host CUDA compiler when it is outside the active Conda environment.
+CUDA_HOME="${CUDA_HOME:-/users/grad/nfeng/miniconda3}" accelerate launch \
     --config_file accelerate.yaml \
-    --num_processes 4 \
-    --gradient_accumulation_steps 2 \
+    --num_processes 2 \
+    --gradient_accumulation_steps 4 \
+    --offload_optimizer_device none \
     --main_process_port 12949 \
     opsd_train.py \
-    --model_name_or_path /data0/shared/Qwen3-1.7B \
+    --model_name_or_path Qwen/Qwen3-1.7B \
     --learning_rate 5e-6 \
     --max_grad_norm 0.1 \
     --per_device_train_batch_size 4 \
     --gradient_checkpointing \
-    --gradient_accumulation_steps 2 \
-    --output_dir  /data0/siyanz/opsd/ \
+    --gradient_accumulation_steps 4 \
+    --output_dir  /data/disk6/nfeng/OPSD/run \
     --run_config qwen31b_gen1024_fixteacher_temp11_forwardbeta0_clip005 \
     --num_train_epochs 30 \
     --max_completion_length 1024 \
     --save_steps 25 \
     --logging_steps 2 \
-    --attn_implementation flash_attention_2 \
+    --attn_implementation sdpa \
     --torch_dtype bfloat16 \
     --max_length 20000 \
     --beta 0 \
     --use_vllm \
     --vllm_mode colocate \
-    --vllm_gpu_memory_utilization 0.6 \
+    --vllm_gpu_memory_utilization 0.4 \
     --vllm_tensor_parallel_size 1 \
     --use_peft \
     --lora_r 64 \
@@ -34,4 +36,4 @@ accelerate launch \
     --lmbda 1 \
     --fixed_teacher \
     --jsd_token_clip 0.05 \
-    --wandb_project OPSD
+    "$@"

@@ -2,6 +2,7 @@ import torch
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
 from datasets import load_dataset
 from vllm import LLM, SamplingParams
@@ -10,6 +11,12 @@ from tqdm import tqdm
 
 # Use math_verify package directly
 from math_verify import parse, verify
+
+# Keep the shared tracker importable when invoked by the launchers in eval/.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tracking import RunStore, record_evaluation
 
 
 def extract_boxed_answer(text: str) -> str:
@@ -183,6 +190,7 @@ def evaluate_math500(
     base_model_name: str = None,
     enable_thinking: bool = True,
     val_n: int = 1,
+    checkpoint_dir: str | None = None,
 ):
     """
     Evaluate model on MATH500 or other datasets using Qwen3 thinking mode with best practices.
@@ -202,6 +210,7 @@ def evaluate_math500(
         dataset_name: Name of dataset to use
         base_model_name: Base model name for logging
         enable_thinking: Whether to use thinking mode
+        checkpoint_dir: Checkpoint directory requested for LoRA inference
     """
     print(f"\n{'='*70}")
     print(f"EVALUATION CONFIGURATION")
@@ -513,10 +522,14 @@ def evaluate_math500(
     # Save detailed results if output file specified
     if output_file:
         output_path = Path(output_file)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        summary = {
+        checkpoint_path = Path(checkpoint_dir).resolve() if checkpoint_dir else None
+        checkpoint_match = re.fullmatch(r"checkpoint-(\d+)", checkpoint_path.name) if checkpoint_path else None
+        checkpoint_step = int(checkpoint_match.group(1)) if checkpoint_match else None
+        config = {
             "base_model": base_model_name,
+            "checkpoint_dir": str(checkpoint_path) if checkpoint_path else None,
+            "checkpoint_step": checkpoint_step,
+            "lora_applied": lora_request is not None,
             "dataset": dataset_name,
             "enable_thinking": enable_thinking,
             "temperature": temperature,
@@ -525,7 +538,11 @@ def evaluate_math500(
             "min_p": min_p,
             "presence_penalty": presence_penalty,
             "max_new_tokens": max_new_tokens,
+            "num_samples": num_samples,
             "val_n": val_n,
+        }
+        summary = {
+            **config,
             "num_problems": num_problems,
             "total_solutions": total,
             "pass_at_n": pass_at_n,
@@ -539,12 +556,39 @@ def evaluate_math500(
             "results": results,
         }
 
-        with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2, ensure_ascii=False)
-
-        print(f"\nDetailed results saved to: {output_file}")
+        _save_evaluation_results(output_path, checkpoint_path, config, summary)
 
     return average_at_n_pct, results
+
+
+def _save_evaluation_results(output_path, checkpoint_path, config, summary):
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    database_path = output_path.with_name(f"{output_path.name}.sqlite3")
+    step = 0
+    if config["lora_applied"]:
+        step = config["checkpoint_step"]
+        if checkpoint_path:
+            for directory in (checkpoint_path, checkpoint_path.parent):
+                candidate = directory / "metrics.sqlite3"
+                if candidate.is_file():
+                    database_path = candidate
+                    break
+
+    if database_path.is_file():
+        record_evaluation(database_path, step=step, payload=summary)
+    else:
+        store = RunStore(output_path.parent, output_path.stem, "evaluation", config, database_path=database_path)
+        try:
+            store.record("evaluation", step, summary)
+            store.finish()
+        finally:
+            store.close()
+
+    with output_path.open("w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2, ensure_ascii=False)
+
+    print(f"\nDetailed results saved to: {output_path}")
+    print(f"Evaluation stored in: {database_path}")
 
 
 def main():
@@ -751,6 +795,7 @@ def main():
         base_model_name=args.base_model,
         enable_thinking=args.enable_thinking,
         val_n=args.val_n,
+        checkpoint_dir=args.checkpoint_dir,
     )
 
     print("\n" + "=" * 70)
