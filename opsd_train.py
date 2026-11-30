@@ -5,7 +5,6 @@ from transformers import AutoTokenizer
 
 from trl import (
     ModelConfig,
-    ScriptArguments,
     TrlParser,
     get_kbit_device_map,
     get_peft_config,
@@ -13,12 +12,13 @@ from trl import (
 )
 from trl.experimental.gold import GOLDConfig
 from opsd_trainer import OPSDTrainer
+from regularization import RegularizationConfig
 from tracking import run_training
 from dataclasses import dataclass, field
 
 
 @dataclass
-class CustomScriptArguments(ScriptArguments):
+class CustomScriptArguments(RegularizationConfig):
     """Extended script arguments with Thinking Machines loss option."""
 
     use_tinker_loss: bool = field(
@@ -245,6 +245,7 @@ if __name__ == "__main__":
         ema_decay=script_args.ema_decay,
         student_thinking=script_args.student_thinking,
         teacher_thinking=script_args.teacher_thinking,
+        regularization_config=script_args,
     )
 
     run_training(

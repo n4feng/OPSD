@@ -1,5 +1,7 @@
 import os
+from functools import partial
 
+import torch
 from datasets import load_dataset
 from transformers import AutoTokenizer
 
@@ -7,7 +9,6 @@ from trl import (
     SFTTrainer,
     SFTConfig,
     ModelConfig,
-    ScriptArguments,
     TrlParser,
     get_kbit_device_map,
     get_peft_config,
@@ -15,10 +16,11 @@ from trl import (
 )
 
 
+from regularization import RegularizationConfig, build_regularizer, token_logps
 from tracking import run_training
 
 
-def make_format_fn(tokenizer):
+def make_format_fn(tokenizer, mark_response=False):
     """
     Returns a formatting function that applies the chat template,
     matching the eval prompt format exactly.
@@ -36,16 +38,54 @@ def make_format_fn(tokenizer):
             },
         ]
         text = tokenizer.apply_chat_template(messages, tokenize=False)
+        if mark_response:
+            prompt = tokenizer.apply_chat_template(messages[:1], tokenize=False, add_generation_prompt=True)
+            prefix = os.path.commonprefix((prompt, text))
+            return {"prompt": prefix, "completion": text[len(prefix):]}
         return {"text": text}
 
     return format_example
 
 
+def collate_with_response_mask(examples, *, collate):
+    batch = collate(examples)
+    # Keep TRL's aligned completion mask for the penalty, then restore the
+    # full-sequence labels used by this script's primary SFT objective.
+    batch["response_mask"] = batch["labels"][:, 1:] != -100
+    batch["labels"] = batch["input_ids"].masked_fill(batch["attention_mask"] == 0, -100)
+    return batch
+
+
+class RegularizedSFTTrainer(SFTTrainer):
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        response_mask = inputs.pop("response_mask")
+        loss, outputs = super().compute_loss(model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch)
+        if model.training:
+            ids = inputs["input_ids"]
+            student = None
+            if getattr(outputs, "logits", None) is not None:
+                student = token_logps(outputs.logits[:, -ids.size(1) : -1], ids[:, 1:])
+            # Trainer divides ordinary microbatch losses after compute_loss, but
+            # token-normalized and custom SFT losses arrive already scaled.
+            scaled = self.compute_loss_func is not None or (
+                self.model_accepts_loss_kwargs and num_items_in_batch is not None
+            )
+            loss = self.regularizer.add_loss(
+                loss, model, ids, inputs["attention_mask"], response_mask,
+                torch.ones(ids.size(0), dtype=torch.bool, device=ids.device),  # supervised reference solutions
+                student_logps=student, scale=1 / self.current_gradient_accumulation_steps if scaled else 1.0,
+            )
+        return (loss, outputs) if return_outputs else loss
+
+
 if __name__ == "__main__":
-    parser = TrlParser((ScriptArguments, SFTConfig, ModelConfig))
+    parser = TrlParser((RegularizationConfig, SFTConfig, ModelConfig))
     parser.set_defaults(report_to="none")
     script_args, training_args, model_args = parser.parse_args_and_config()
     training_args.report_to = []
+    regularize = script_args.regularizer_weight > 0
+    if regularize and (training_args.packing or training_args.padding_free):
+        raise ValueError("SFT regularization requires one padded row per solution. Disable packing and padding_free.")
 
     ################
     # Run Name
@@ -72,8 +112,6 @@ if __name__ == "__main__":
     ################
     # Model & Tokenizer
     ################
-    import torch
-
     model_kwargs = dict(
         revision=model_args.model_revision,
         trust_remote_code=model_args.trust_remote_code,
@@ -105,7 +143,7 @@ if __name__ == "__main__":
 
     dataset = load_dataset("siyanzhao/Openthoughts_math_30k_opsd")
     train_dataset = dataset["train"]
-    train_dataset = train_dataset.map(make_format_fn(tokenizer), remove_columns=train_dataset.column_names)
+    train_dataset = train_dataset.map(make_format_fn(tokenizer, regularize), remove_columns=train_dataset.column_names)
 
     # Take 1% of train for evaluation if no eval split exists
     split_dataset = train_dataset.train_test_split(test_size=0.01, seed=42)
@@ -115,7 +153,8 @@ if __name__ == "__main__":
     ################
     # Training
     ################
-    trainer = SFTTrainer(
+    trainer_class = RegularizedSFTTrainer if regularize else SFTTrainer
+    trainer = trainer_class(
         model=model_args.model_name_or_path,
         args=training_args,
         train_dataset=train_dataset,
@@ -123,5 +162,9 @@ if __name__ == "__main__":
         processing_class=tokenizer,
         peft_config=get_peft_config(model_args),
     )
+    trainer.regularizer = build_regularizer(trainer, script_args)
+    if regularize:
+        trainer.data_collator.completion_only_loss = True
+        trainer.data_collator = partial(collate_with_response_mask, collate=trainer.data_collator)
 
     run_training(trainer, name=run_name, kind="sft", script_args=script_args, model_args=model_args)

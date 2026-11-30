@@ -1,9 +1,7 @@
 import os
-import re
 from functools import partial
 
-from math_verify import parse, verify
-
+import torch
 from datasets import load_dataset
 from transformers import AutoTokenizer
 
@@ -11,7 +9,6 @@ from trl import (
     GRPOTrainer,
     GRPOConfig,
     ModelConfig,
-    ScriptArguments,
     TrlParser,
     get_kbit_device_map,
     get_peft_config,
@@ -19,11 +16,13 @@ from trl import (
 )
 from dataclasses import dataclass, field
 
+from regularization import RegularizationConfig, build_regularizer
+from rewards import extract_boxed_answer, reward_correctness
 from tracking import run_training
 
 
 @dataclass
-class CustomScriptArguments(ScriptArguments):
+class CustomScriptArguments(RegularizationConfig):
     """Extended script arguments with GRPO-specific options."""
 
     run_config: str = field(
@@ -34,6 +33,38 @@ class CustomScriptArguments(ScriptArguments):
             "automatic name based on hyperparameters."
         },
     )
+
+
+class RegularizedGRPOTrainer(GRPOTrainer):
+    def _calculate_rewards(self, inputs, prompts, completions, completion_ids_list):
+        rewards = super()._calculate_rewards(inputs, prompts, completions, completion_ids_list)
+        if self.model.training:
+            # TRL gathers rewards across ranks before computing group-relative advantages.
+            start = self.accelerator.process_index * len(prompts)
+            self._local_correctness = rewards[start : start + len(prompts), 0]
+        return rewards
+
+    def _generate_and_score_completions(self, inputs):
+        batch = super()._generate_and_score_completions(inputs)
+        if self.model.training:
+            # Keep labels aligned when TRL shuffles, splits, and reuses this rollout batch.
+            batch["correctness"] = self._local_correctness
+            del self._local_correctness
+        return batch
+
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        loss = super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+        if not model.training:
+            return loss
+        input_ids = torch.cat((inputs["prompt_ids"], inputs["completion_ids"]), dim=1)
+        completion_mask = inputs["completion_mask"]
+        attention_mask = torch.cat((inputs["prompt_mask"], completion_mask), dim=1)
+        if "tool_mask" in inputs:
+            completion_mask = completion_mask * inputs["tool_mask"]
+        return self.regularizer.add_loss(
+            loss, model, input_ids, attention_mask, completion_mask, inputs["correctness"],
+            scale=1.0 / self.current_gradient_accumulation_steps,
+        )
 
 
 def completion_rows(trainer, _step):
@@ -52,74 +83,6 @@ def completion_rows(trainer, _step):
             "rewards": {name: values[index] for name, values in logs["rewards"].items()},
         })
     return rows
-
-
-def extract_boxed_answer(text):
-    """
-    Extract the answer from \\boxed{} format.
-    For thinking models, only searches after </think> to avoid picking up
-    intermediate answers from the thinking block.
-    Handles nested braces correctly (e.g. \\boxed{\\frac{1}{2}}).
-    """
-    # For thinking models (e.g. Qwen3), only look after </think>
-    think_end = text.rfind("</think>")
-    search_text = text[think_end + len("</think>") :] if think_end != -1 else text
-
-    idx = search_text.find(r"\boxed{")
-    if idx == -1:
-        return None
-    start = idx + len(r"\boxed{")
-    depth = 1
-    i = start
-    while i < len(search_text) and depth > 0:
-        if search_text[i] == "{":
-            depth += 1
-        elif search_text[i] == "}":
-            depth -= 1
-        i += 1
-    if depth == 0:
-        return search_text[start : i - 1].strip()
-    return None
-
-
-def _preprocess_for_parse(answer):
-    """Convert ratio notation a:b → \\frac{a}{b} so math_verify can parse it."""
-    if answer is None:
-        return None
-    ratio_match = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*:\s*(-?\d+(?:\.\d+)?)\s*", answer)
-    if ratio_match:
-        return rf"\frac{{{ratio_match.group(1)}}}{{{ratio_match.group(2)}}}"
-    return answer
-
-
-def reward_correctness(completions, Answer, **kwargs):
-    rewards = []
-    for i, (completion, ground_truth) in enumerate(zip(completions, Answer)):
-        pred_answer = extract_boxed_answer(completion)
-
-        reward = 0.0
-
-        # Try math_verify for mathematical equivalence (handles fractions, algebra, etc.)
-        # Only use it when both sides actually parse to something (avoids silent None returns
-        # for MCQ answers like "E" which parse() returns None for)
-        gold_parsed = parse(ground_truth)
-        pred_parsed = parse(_preprocess_for_parse(pred_answer))
-        if gold_parsed is not None and pred_parsed is not None:
-            try:
-                reward = 1.0 if verify(gold_parsed, pred_parsed) else 0.0
-            except Exception:
-                pass
-
-        # Fallback: whitespace-stripped string match (handles MCQ like "E", "A", etc.)
-        if reward == 0.0:
-            pred_norm = re.sub(r"\s+", "", pred_answer or "").lower()
-            gt_norm = re.sub(r"\s+", "", ground_truth or "").lower()
-            if pred_norm and pred_norm == gt_norm:
-                reward = 1.0
-
-        rewards.append(reward)
-
-    return rewards
 
 
 def make_format_prompt(tokenizer):
@@ -196,8 +159,6 @@ if __name__ == "__main__":
     ################
     # Model & Tokenizer
     ################
-    import torch
-
     # Determine dtype
     if hasattr(model_args, "torch_dtype") and model_args.torch_dtype is not None:
         if isinstance(model_args.torch_dtype, str):
@@ -263,7 +224,8 @@ if __name__ == "__main__":
     ################
     # Training
     ################
-    trainer = GRPOTrainer(
+    trainer_class = RegularizedGRPOTrainer if script_args.regularizer_weight else GRPOTrainer
+    trainer = trainer_class(
         model=model_args.model_name_or_path,
         reward_funcs=reward_correctness,
         args=training_args,
@@ -272,6 +234,8 @@ if __name__ == "__main__":
         processing_class=tokenizer,
         peft_config=get_peft_config(model_args),
     )
+
+    trainer.regularizer = build_regularizer(trainer, script_args)
 
     # Auto-resume from latest checkpoint if one exists
     resume_from_checkpoint = None

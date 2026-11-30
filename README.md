@@ -302,6 +302,13 @@ bash run_eval_nonthink.sh
 | `--reason_first` | `False` | Prepend an explicit rationalization to the teacher context before distillation. |
 | `--run_config` | `None` | Custom name for the run and subdirectory under `--output_dir`. |
 
+All three training scripts accept `--regularizer_weight` (default `0`). For example, add
+`--regularizer_weight 0.1` to enable `pointwise_logistic`. It compares the current and initial
+policies' mean log-probabilities over each response, using the math verifier for OPSD/GRPO and
+positive labels for supervised SFT solutions. Regularized SFT uses unpacked, padded batches.
+To substitute a term in Python, pass a callable with the `Regularizer` signature to `build_regularizer`
+in [regularization.py](regularization.py).
+
 ### SFT Baseline
 
 See [`scripts/run_sft.sh`](scripts/run_sft.sh).

@@ -19,12 +19,14 @@ class SelfDistillationDataCollator:
         reason_first=True,
         student_thinking=False,
         teacher_thinking=True,
+        include_answers=False,
     ):
         self.tokenizer = tokenizer
         self.max_length = max_length
         self.reason_first = reason_first
         self.student_thinking = student_thinking
         self.teacher_thinking = teacher_thinking
+        self.include_answers = include_answers
 
         # Prompt for reasoning about the solution before teaching
         self.reason_first_prompt = (
@@ -137,6 +139,8 @@ class SelfDistillationDataCollator:
             # Keep individual lengths for proper masking
             "student_prompt_lengths_per_example": torch.tensor(student_prompt_lengths),
         }
+        if self.include_answers:
+            result["Answer"] = [feature["Answer"] for feature in features]
 
         if self.reason_first:
             # Tokenize reasoning prompts

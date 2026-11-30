@@ -62,6 +62,7 @@ from trl.trainer.utils import (
 )
 from trl.experimental.gold.gold_config import GOLDConfig
 from data_collator import SelfDistillationDataCollator
+from regularization import RegularizationConfig, build_regularizer, token_logps
 
 
 if is_peft_available():
@@ -141,6 +142,7 @@ class OPSDTrainer(SFTTrainer):
         ema_decay: float = 0.999,
         student_thinking: bool = False,
         teacher_thinking: bool = True,
+        regularization_config: RegularizationConfig | None = None,
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
         self.model_revision = getattr(args, "student_model_revision", None)
@@ -156,6 +158,7 @@ class OPSDTrainer(SFTTrainer):
                 reason_first=reason_first,
                 student_thinking=student_thinking,
                 teacher_thinking=teacher_thinking,
+                include_answers=bool(regularization_config and regularization_config.regularizer_weight),
             )
 
         super().__init__(
@@ -188,6 +191,7 @@ class OPSDTrainer(SFTTrainer):
         self.use_ema_teacher = use_ema_teacher
         self.ema_decay = ema_decay
         self._ema_params = None  # lazily initialized on first optimizer step
+        self.regularizer = build_regularizer(self, regularization_config or RegularizationConfig())
 
         # Validate fixed_teacher option
         if self.fixed_teacher and peft_config is None:
@@ -361,6 +365,8 @@ class OPSDTrainer(SFTTrainer):
             "problem",
             "solution",
         ]
+        if getattr(self, "regularizer", None) is not None:
+            required_columns.append("Answer")
         if self._signature_columns is None:
             self._signature_columns = required_columns
         else:
@@ -633,6 +639,15 @@ class OPSDTrainer(SFTTrainer):
 
         # Extract only what we need and convert to log-probs immediately
         student_logits = outputs_student.logits[:, student_prompt_len - 1 : -1, :]
+        regularizer_logps = None
+        if self.regularizer is not None and model.training:
+            # vLLM re-tokenizes and can truncate the prompt before appending its padded completion.
+            response_start = student_prompt_len
+            if self.use_vllm:
+                response_start = inputs["student_input_ids"].shape[1] - self.generation_config.max_new_tokens
+            regularizer_logps = token_logps(
+                outputs_student.logits[:, response_start - 1 : -1], inputs["student_input_ids"][:, response_start:]
+            )
 
         if self.use_thinking_machines_loss:
             # For reverse KL, we only need log-probs of sampled tokens
@@ -733,6 +748,17 @@ class OPSDTrainer(SFTTrainer):
                 token_clip=self.jsd_token_clip,
             )
             del student_logits_for_loss, teacher_logits_for_loss
+
+        if regularizer_logps is not None:
+            loss = self.regularizer.add_loss(
+                loss,
+                model,
+                inputs["student_input_ids"],
+                inputs["student_attention_mask"],
+                inputs["student_attention_mask"][:, response_start:],
+                inputs["correctness"],
+                student_logps=regularizer_logps,
+            )
 
         empty_cache()
 
@@ -1400,6 +1426,12 @@ class OPSDTrainer(SFTTrainer):
             labels[labels == self.processing_class.pad_token_id] = -100
 
         inputs["labels"] = labels
+        if self.regularizer is not None:
+            from rewards import reward_correctness
+
+            inputs["correctness"] = torch.tensor(
+                reward_correctness(completion_texts, inputs.pop("Answer")), device=generated_ids.device
+            )
 
         samples = list(zip(prompt_texts, completion_texts))
         if self.log_completions:
