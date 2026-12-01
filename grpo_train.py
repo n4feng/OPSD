@@ -16,9 +16,9 @@ from trl import (
 )
 from dataclasses import dataclass, field
 
-from regularization import RegularizationConfig, build_regularizer
+from regularization import RegularizationConfig, _score_response, build_regularizer, token_logps
 from rewards import extract_boxed_answer, reward_correctness
-from tracking import run_training
+from tracking import run_training, track_trajectory_perplexity
 
 
 @dataclass
@@ -38,7 +38,7 @@ class CustomScriptArguments(RegularizationConfig):
 class RegularizedGRPOTrainer(GRPOTrainer):
     def _calculate_rewards(self, inputs, prompts, completions, completion_ids_list):
         rewards = super()._calculate_rewards(inputs, prompts, completions, completion_ids_list)
-        if self.model.training:
+        if self.model.training and self.regularizer is not None:
             # TRL gathers rewards across ranks before computing group-relative advantages.
             start = self.accelerator.process_index * len(prompts)
             self._local_correctness = rewards[start : start + len(prompts), 0]
@@ -46,23 +46,53 @@ class RegularizedGRPOTrainer(GRPOTrainer):
 
     def _generate_and_score_completions(self, inputs):
         batch = super()._generate_and_score_completions(inputs)
-        if self.model.training:
+        if self.model.training and self.regularizer is not None:
             # Keep labels aligned when TRL shuffles, splits, and reuses this rollout batch.
             batch["correctness"] = self._local_correctness
             del self._local_correctness
         return batch
 
+    def _get_per_token_logps_and_entropies(self, model, input_ids, attention_mask, logits_to_keep, *args, **kwargs):
+        captured = getattr(self, "_loss_logps", None)
+        if captured is None:
+            return super()._get_per_token_logps_and_entropies(
+                model, input_ids, attention_mask, logits_to_keep, *args, **kwargs
+            )
+
+        # Use unit-temperature scores from TRL's training forward, including chunked batches.
+        def capture_logits(module, args, model_inputs, output):
+            targets = model_inputs["input_ids"][:, -logits_to_keep:]
+            with torch.set_grad_enabled(torch.is_grad_enabled() and self.regularizer is not None):
+                captured.append(token_logps(output.logits[:, -(logits_to_keep + 1) : -1], targets))
+
+        with model.register_forward_hook(capture_logits, with_kwargs=True):
+            return super()._get_per_token_logps_and_entropies(
+                model, input_ids, attention_mask, logits_to_keep, *args, **kwargs
+            )
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        loss = super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
         if not model.training:
-            return loss
+            return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+        self._loss_logps = captured = []
+        try:
+            loss = super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+        finally:
+            del self._loss_logps
         input_ids = torch.cat((inputs["prompt_ids"], inputs["completion_ids"]), dim=1)
         completion_mask = inputs["completion_mask"]
         attention_mask = torch.cat((inputs["prompt_mask"], completion_mask), dim=1)
         if "tool_mask" in inputs:
             completion_mask = completion_mask * inputs["tool_mask"]
+        if not captured:  # Fused Liger loss does not expose per-token logits.
+            with torch.set_grad_enabled(torch.is_grad_enabled() and self.regularizer is not None):
+                captured.append(_score_response(model, input_ids, attention_mask, inputs["prompt_ids"].size(1)))
+        student_logps = captured[0] if len(captured) == 1 else torch.cat(captured, dim=0)
+        track_trajectory_perplexity(self, student_logps, completion_mask)
+        if self.regularizer is None:
+            return loss
         return self.regularizer.add_loss(
             loss, model, input_ids, attention_mask, completion_mask, inputs["correctness"],
+            student_logps=student_logps,
             scale=1.0 / self.current_gradient_accumulation_steps,
         )
 
@@ -224,8 +254,7 @@ if __name__ == "__main__":
     ################
     # Training
     ################
-    trainer_class = RegularizedGRPOTrainer if script_args.regularizer_weight else GRPOTrainer
-    trainer = trainer_class(
+    trainer = RegularizedGRPOTrainer(
         model=model_args.model_name_or_path,
         reward_funcs=reward_correctness,
         args=training_args,

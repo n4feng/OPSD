@@ -14,13 +14,14 @@ EVALUATION_SETTINGS = (
     "dataset", "val_n", "enable_thinking", "base_model", "temperature", "top_p", "top_k",
     "min_p", "presence_penalty", "max_new_tokens", "num_samples",
 )
+TRAJECTORY_PERPLEXITY = "mean_trajectory_perplexity"
 
 
 def is_number(value) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def write_plot(series: dict, path: Path) -> None:
+def write_plot(series: dict, path: Path, *, step_label: str = "Step") -> None:
     import matplotlib
 
     matplotlib.use("Agg")
@@ -35,7 +36,7 @@ def write_plot(series: dict, path: Path) -> None:
             steps, values = zip(*sorted(points.items()))
             axis.plot(steps, values, label=label, marker="." if len(steps) < 30 else None)
         axis.set_title(metric)
-        axis.set_xlabel("Step")
+        axis.set_xlabel(step_label)
         axis.xaxis.set_major_locator(MaxNLocator(integer=True))
         if any(label for label in groups):
             axis.legend()
@@ -44,6 +45,28 @@ def write_plot(series: dict, path: Path) -> None:
     figure.tight_layout()
     figure.savefig(path)
     plt.close(figure)
+
+
+def _write_trajectory_plot(points: dict, database: Path) -> Path | None:
+    if not points:
+        return None
+    prefix = "" if database.name == "metrics.sqlite3" else f"{database.stem}."
+    path = database.with_name(f"{prefix}trajectory_perplexity.png")
+    write_plot({"Mean trajectory perplexity": {"": points}}, path, step_label="Optimizer step")
+    return path
+
+
+def plot_run_trajectory_perplexity(database: Path) -> Path | None:
+    """Write the per-update trajectory perplexity plot when training finishes."""
+    uri = f"{database.resolve().as_uri()}?mode=ro"
+    points = {}
+    with closing(sqlite3.connect(uri, uri=True)) as connection:
+        rows = connection.execute("SELECT step, payload_json FROM events WHERE kind = 'trajectory_perplexity' ORDER BY id")
+        for step, payload in rows:
+            value = json.loads(payload).get(TRAJECTORY_PERPLEXITY)
+            if step is not None and is_number(value):
+                points[step] = value
+    return _write_trajectory_plot(points, database)
 
 
 def stream_report(connection: sqlite3.Connection, file: TextIO) -> tuple[Counter, dict, dict]:
@@ -81,6 +104,11 @@ def stream_report(connection: sqlite3.Connection, file: TextIO) -> tuple[Counter
                     latest_metrics[name] = (step, value)
                     if step is not None:
                         series[name][""][step] = value
+        elif kind == "trajectory_perplexity":
+            value = payload.get(TRAJECTORY_PERPLEXITY)
+            if step is not None and is_number(value):
+                latest_metrics[TRAJECTORY_PERPLEXITY] = (step, value)
+                series[TRAJECTORY_PERPLEXITY][""][step] = value
         elif kind == "evaluation":
             settings = tuple(payload.get(name) for name in EVALUATION_SETTINGS)
             dataset, val_n, thinking = settings[:3]
@@ -116,6 +144,11 @@ def write_report(database: Path) -> None:
     for name, (step, value) in sorted(latest_metrics.items()):
         print(f"{name}={value:.6g} (step {step})")
     print(f"JSON report saved to {json_path}")
+
+    trajectory_points = series.pop(TRAJECTORY_PERPLEXITY, {}).get("", {})
+    trajectory_plot = _write_trajectory_plot(trajectory_points, database)
+    if trajectory_plot is not None:
+        print(f"Plot saved to {trajectory_plot}")
 
     if series:
         plot_path = database.with_name(f"{prefix}metrics.png")

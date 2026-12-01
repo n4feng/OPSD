@@ -79,6 +79,12 @@ python report.py /path/to/run
 
 The JSON report is saved as `report.json`. Math evaluation prints its results and saves detailed JSON. If the checkpoint belongs to a tracked training run, evaluation also records its results in that run's database. Standalone evaluations save a database alongside their JSON output.
 
+OPSD and GRPO record mean trajectory perplexity after every optimizer step. Each point averages
+response perplexities across the step's microbatches and ranks with equal weight per response.
+Scores use unit-temperature student probabilities from the training forward pass and exclude
+masked tokens. When training finishes, it saves `trajectory_perplexity.png` to the run directory.
+The report command also regenerates this plot.
+
 ### Evaluation Results across Tasks on Qwen3-1.7B
 
 ## Thinking Mode Eval:
@@ -308,6 +314,13 @@ policies' mean log-probabilities over each response, using the math verifier for
 positive labels for supervised SFT solutions. Regularized SFT uses unpacked, padded batches.
 To substitute a term in Python, pass a callable with the `Regularizer` signature to `build_regularizer`
 in [regularization.py](regularization.py).
+
+Run the baseline launchers with regularization enabled and a distinct run name.
+
+```bash
+bash scripts/run_grpo.sh --regularizer_weight 0.1 --run_config qwen4b-2epoch-reg01
+bash scripts/run_opsd_1b.sh --regularizer_weight 0.1 --run_config qwen31b-reg01
+```
 
 ### SFT Baseline
 

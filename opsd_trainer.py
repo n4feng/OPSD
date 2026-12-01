@@ -63,6 +63,7 @@ from trl.trainer.utils import (
 from trl.experimental.gold.gold_config import GOLDConfig
 from data_collator import SelfDistillationDataCollator
 from regularization import RegularizationConfig, build_regularizer, token_logps
+from tracking import track_trajectory_perplexity
 
 
 if is_peft_available():
@@ -639,15 +640,18 @@ class OPSDTrainer(SFTTrainer):
 
         # Extract only what we need and convert to log-probs immediately
         student_logits = outputs_student.logits[:, student_prompt_len - 1 : -1, :]
-        regularizer_logps = None
-        if self.regularizer is not None and model.training:
+        apply_regularizer = model.training and self.regularizer is not None
+        if model.training and (apply_regularizer or getattr(self, "_trajectory_perplexity_totals", None) is not None):
             # vLLM re-tokenizes and can truncate the prompt before appending its padded completion.
             response_start = student_prompt_len
             if self.use_vllm:
                 response_start = inputs["student_input_ids"].shape[1] - self.generation_config.max_new_tokens
-            regularizer_logps = token_logps(
-                outputs_student.logits[:, response_start - 1 : -1], inputs["student_input_ids"][:, response_start:]
-            )
+            response_mask = inputs["student_attention_mask"][:, response_start:]
+            with torch.set_grad_enabled(torch.is_grad_enabled() and apply_regularizer):
+                response_logps = token_logps(
+                    outputs_student.logits[:, response_start - 1 : -1], inputs["student_input_ids"][:, response_start:]
+                )
+            track_trajectory_perplexity(self, response_logps, response_mask)
 
         if self.use_thinking_machines_loss:
             # For reverse KL, we only need log-probs of sampled tokens
@@ -749,15 +753,15 @@ class OPSDTrainer(SFTTrainer):
             )
             del student_logits_for_loss, teacher_logits_for_loss
 
-        if regularizer_logps is not None:
+        if apply_regularizer:
             loss = self.regularizer.add_loss(
                 loss,
                 model,
                 inputs["student_input_ids"],
                 inputs["student_attention_mask"],
-                inputs["student_attention_mask"][:, response_start:],
+                response_mask,
                 inputs["correctness"],
-                student_logps=regularizer_logps,
+                student_logps=response_logps,
             )
 
         empty_cache()

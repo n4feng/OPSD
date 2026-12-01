@@ -106,10 +106,26 @@ def record_evaluation(database_path, *, step, payload):
         _insert_event(connection, "evaluation", step, payload)
 
 
+def track_trajectory_perplexity(trainer, token_logps, response_mask):
+    """Accumulate one perplexity per nonempty response in the current optimizer step."""
+    totals = getattr(trainer, "_trajectory_perplexity_totals", None)
+    if totals is None:
+        return
+
+    mask = response_mask.bool()
+    lengths = mask.sum(dim=-1)
+    logp_sums = token_logps.detach().masked_fill(~mask, 0).sum(dim=-1, dtype=totals.dtype)
+    perplexities = (-logp_sums / lengths.clamp_min(1)).exp()
+    totals[0] += perplexities.masked_fill(lengths == 0, 0).sum()
+    totals[1] += (lengths > 0).sum()
+
+
 def run_training(
     trainer, *, name, kind, script_args, model_args, checkpoint=None, completion_rows=None, save_generations=None
 ):
     from transformers import TrainerCallback
+
+    track_perplexity = kind in ("grpo", "opsd")
 
     class SQLiteCallback(TrainerCallback):
         last_completion_step = None
@@ -125,6 +141,17 @@ def run_training(
                     self.last_completion_step = state.global_step
 
         def on_step_end(self, args, state, control, **kwargs):
+            if track_perplexity:
+                totals = trainer._trajectory_perplexity_totals
+                summed = trainer.accelerator.reduce(totals, reduction="sum")
+                perplexity_sum, count = summed.tolist()
+                totals.zero_()
+                if store is not None:
+                    store.record(
+                        "trajectory_perplexity", state.global_step,
+                        {"mean_trajectory_perplexity": perplexity_sum / count if count else None,
+                         "num_trajectories": int(count)},
+                    )
             if state.is_world_process_zero and save_generations is not None and state.global_step % 5 == 0:
                 save_generations(store, state.global_step)
 
@@ -145,12 +172,23 @@ def run_training(
                 config["resume_from_checkpoint"] = str(checkpoint)
             resume_step = int(Path(checkpoint).name.rsplit("-", 1)[-1]) if checkpoint is not None else None
             store = RunStore(trainer.args.output_dir, name, kind, config, resume_step=resume_step)
-            trainer.add_callback(SQLiteCallback())
             print(f"Experiment database: {store.path}", flush=True)
+        if track_perplexity:
+            import torch
+
+            trainer._trajectory_perplexity_totals = torch.zeros(2, device=trainer.accelerator.device, dtype=torch.float64)
+        if store is not None or track_perplexity:
+            trainer.add_callback(SQLiteCallback())
         trainer.train(resume_from_checkpoint=checkpoint)
         trainer.save_model(trainer.args.output_dir)
         if store is not None:
             store.finish()
+            if track_perplexity:
+                from report import plot_run_trajectory_perplexity
+
+                plot_path = plot_run_trajectory_perplexity(store.path)
+                if plot_path is not None:
+                    print(f"Plot saved to {plot_path}", flush=True)
     finally:
         if store is not None:
             store.close()
