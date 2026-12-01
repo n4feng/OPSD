@@ -16,7 +16,13 @@ from trl import (
 )
 from dataclasses import dataclass, field
 
-from regularization import RegularizationConfig, _score_response, build_regularizer, token_logps
+from regularization import (
+    RegularizationConfig,
+    RegularizerFactory,
+    _score_response,
+    make_regularizer_factory,
+    token_logps,
+)
 from rewards import extract_boxed_answer, reward_correctness
 from tracking import run_training, track_trajectory_perplexity
 
@@ -36,6 +42,10 @@ class CustomScriptArguments(RegularizationConfig):
 
 
 class RegularizedGRPOTrainer(GRPOTrainer):
+    def __init__(self, *args, regularizer_factory: RegularizerFactory | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.regularizer = regularizer_factory(self) if regularizer_factory is not None else None
+
     def _calculate_rewards(self, inputs, prompts, completions, completion_ids_list):
         rewards = super()._calculate_rewards(inputs, prompts, completions, completion_ids_list)
         if self.model.training and self.regularizer is not None:
@@ -71,7 +81,8 @@ class RegularizedGRPOTrainer(GRPOTrainer):
             )
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        if not model.training:
+        track_perplexity = getattr(self, "_trajectory_perplexity_totals", None) is not None
+        if not model.training or (self.regularizer is None and not track_perplexity):
             return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
         self._loss_logps = captured = []
         try:
@@ -262,9 +273,8 @@ if __name__ == "__main__":
         eval_dataset=eval_dataset,
         processing_class=tokenizer,
         peft_config=get_peft_config(model_args),
+        regularizer_factory=make_regularizer_factory(script_args),
     )
-
-    trainer.regularizer = build_regularizer(trainer, script_args)
 
     # Auto-resume from latest checkpoint if one exists
     resume_from_checkpoint = None

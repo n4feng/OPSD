@@ -62,7 +62,7 @@ from trl.trainer.utils import (
 )
 from trl.experimental.gold.gold_config import GOLDConfig
 from data_collator import SelfDistillationDataCollator
-from regularization import RegularizationConfig, build_regularizer, token_logps
+from regularization import RegularizationConfig, RegularizerFactory, make_regularizer_factory, token_logps
 from tracking import track_trajectory_perplexity
 
 
@@ -144,12 +144,16 @@ class OPSDTrainer(SFTTrainer):
         student_thinking: bool = False,
         teacher_thinking: bool = True,
         regularization_config: RegularizationConfig | None = None,
+        regularizer_factory: RegularizerFactory | None = None,
     ):
         self.model_name_or_path = model if isinstance(model, str) else model.config._name_or_path
         self.model_revision = getattr(args, "student_model_revision", None)
         if isinstance(model, str) and self.model_revision is not None:
             args.model_init_kwargs = args.model_init_kwargs or {}
             args.model_init_kwargs.setdefault("revision", self.model_revision)
+
+        if regularizer_factory is None and regularization_config is not None:
+            regularizer_factory = make_regularizer_factory(regularization_config)
 
         # Custom data collator for self-distillation
         if data_collator is None:
@@ -159,7 +163,7 @@ class OPSDTrainer(SFTTrainer):
                 reason_first=reason_first,
                 student_thinking=student_thinking,
                 teacher_thinking=teacher_thinking,
-                include_answers=bool(regularization_config and regularization_config.regularizer_weight),
+                include_answers=regularizer_factory is not None,
             )
 
         super().__init__(
@@ -192,7 +196,7 @@ class OPSDTrainer(SFTTrainer):
         self.use_ema_teacher = use_ema_teacher
         self.ema_decay = ema_decay
         self._ema_params = None  # lazily initialized on first optimizer step
-        self.regularizer = build_regularizer(self, regularization_config or RegularizationConfig())
+        self.regularizer = regularizer_factory(self) if regularizer_factory is not None else None
 
         # Validate fixed_teacher option
         if self.fixed_teacher and peft_config is None:

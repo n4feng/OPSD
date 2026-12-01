@@ -16,7 +16,7 @@ from trl import (
 )
 
 
-from regularization import RegularizationConfig, build_regularizer, token_logps
+from regularization import RegularizationConfig, RegularizerFactory, make_regularizer_factory, token_logps
 from tracking import run_training
 
 
@@ -57,7 +57,20 @@ def collate_with_response_mask(examples, *, collate):
 
 
 class RegularizedSFTTrainer(SFTTrainer):
+    def __init__(self, *args, regularizer_factory: RegularizerFactory | None = None, **kwargs):
+        super().__init__(*args, **kwargs)
+        if regularizer_factory is not None and (self.args.packing or self.padding_free):
+            raise ValueError("SFT regularization requires one padded row per solution. Disable packing and padding_free.")
+        self.regularizer = regularizer_factory(self) if regularizer_factory is not None else None
+        if self.regularizer is not None:
+            self.data_collator.completion_only_loss = True
+            self.data_collator = partial(collate_with_response_mask, collate=self.data_collator)
+
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        if self.regularizer is None:
+            return super().compute_loss(
+                model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+            )
         response_mask = inputs.pop("response_mask")
         loss, outputs = super().compute_loss(model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch)
         if model.training:
@@ -83,9 +96,7 @@ if __name__ == "__main__":
     parser.set_defaults(report_to="none")
     script_args, training_args, model_args = parser.parse_args_and_config()
     training_args.report_to = []
-    regularize = script_args.regularizer_weight > 0
-    if regularize and (training_args.packing or training_args.padding_free):
-        raise ValueError("SFT regularization requires one padded row per solution. Disable packing and padding_free.")
+    regularizer_factory = make_regularizer_factory(script_args)
 
     ################
     # Run Name
@@ -143,7 +154,10 @@ if __name__ == "__main__":
 
     dataset = load_dataset("siyanzhao/Openthoughts_math_30k_opsd")
     train_dataset = dataset["train"]
-    train_dataset = train_dataset.map(make_format_fn(tokenizer, regularize), remove_columns=train_dataset.column_names)
+    train_dataset = train_dataset.map(
+        make_format_fn(tokenizer, mark_response=regularizer_factory is not None),
+        remove_columns=train_dataset.column_names,
+    )
 
     # Take 1% of train for evaluation if no eval split exists
     split_dataset = train_dataset.train_test_split(test_size=0.01, seed=42)
@@ -153,18 +167,14 @@ if __name__ == "__main__":
     ################
     # Training
     ################
-    trainer_class = RegularizedSFTTrainer if regularize else SFTTrainer
-    trainer = trainer_class(
+    trainer = RegularizedSFTTrainer(
         model=model_args.model_name_or_path,
         args=training_args,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         processing_class=tokenizer,
         peft_config=get_peft_config(model_args),
+        regularizer_factory=regularizer_factory,
     )
-    trainer.regularizer = build_regularizer(trainer, script_args)
-    if regularize:
-        trainer.data_collator.completion_only_loss = True
-        trainer.data_collator = partial(collate_with_response_mask, collate=trainer.data_collator)
 
     run_training(trainer, name=run_name, kind="sft", script_args=script_args, model_args=model_args)

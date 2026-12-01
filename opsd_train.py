@@ -12,7 +12,7 @@ from trl import (
 )
 from trl.experimental.gold import GOLDConfig
 from opsd_trainer import OPSDTrainer
-from regularization import RegularizationConfig
+from regularization import RegularizationConfig, make_regularizer_factory
 from tracking import run_training
 from dataclasses import dataclass, field
 
@@ -245,7 +245,7 @@ if __name__ == "__main__":
         ema_decay=script_args.ema_decay,
         student_thinking=script_args.student_thinking,
         teacher_thinking=script_args.teacher_thinking,
-        regularization_config=script_args,
+        regularizer_factory=make_regularizer_factory(script_args),
     )
 
     run_training(

@@ -1,8 +1,9 @@
 """Optional response-level losses shared by the three training entry points."""
 
 from dataclasses import dataclass, field
+from functools import partial
 from math import isfinite
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
 import torch
 from accelerate.utils import is_peft_model
@@ -10,6 +11,10 @@ from torch import Tensor
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from trl import ScriptArguments
+
+
+if TYPE_CHECKING:
+    from transformers import Trainer
 
 
 @dataclass
@@ -87,6 +92,16 @@ class LossHook:
         if penalty.ndim != 0:
             raise ValueError("A regularizer must return a scalar loss")
         return base_loss + scale * self.weight * penalty
+
+
+RegularizerFactory = Callable[["Trainer"], LossHook]
+
+
+def make_regularizer_factory(config: RegularizationConfig) -> RegularizerFactory | None:
+    """Bind the CLI configuration, deferring reference setup until the trainer exists."""
+    if config.regularizer_weight == 0:
+        return None
+    return partial(build_regularizer, config=config)
 
 
 def build_regularizer(trainer, config: RegularizationConfig, term: Regularizer = pointwise_logistic):
